@@ -103,8 +103,13 @@ export const MODEL_ROLE_ENV: Readonly<Record<ModelRole, string>> = {
  */
 export const ANTHROPIC_BEARER_TOKEN_ENV = 'ANTHROPIC_AUTH_TOKEN';
 
-/** Whether Anthropic runs on the bearer token. An API key or Claude Code token takes precedence. */
+/**
+ * Whether Anthropic runs on the bearer token. An API key or Claude Code token takes precedence, and
+ * so does the generic key while one model runs everything. With two models the generic key may
+ * belong to the other provider, so it does not displace the token.
+ */
 export function usesAnthropicBearerToken(): boolean {
+  if (!exploitModelConfigured() && process.env[GENERIC_API_KEY_ENV]) return false;
   if (PROVIDER_API_KEY_ENV.anthropic.some((name) => Boolean(process.env[name]))) return false;
   return Boolean(process.env[ANTHROPIC_BEARER_TOKEN_ENV]);
 }

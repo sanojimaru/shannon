@@ -81,17 +81,20 @@ export class TaskFormationModelError extends Error {
   override readonly name = 'TaskFormationModelError';
   readonly failureType = 'TaskFormationModelError' as const;
   readonly retryable: boolean;
+  readonly credentialRejected: boolean;
   readonly fallbackReason: TaskFormationFallbackReason | undefined;
   readonly metrics: StageMetrics;
 
   constructor(options: {
     message: string;
     retryable: boolean;
+    credentialRejected?: boolean;
     fallbackReason?: TaskFormationFallbackReason;
     metrics: StageMetrics;
   }) {
     super(options.message);
     this.retryable = options.retryable;
+    this.credentialRejected = options.credentialRejected ?? false;
     this.fallbackReason = options.fallbackReason;
     this.metrics = options.metrics;
   }
@@ -365,6 +368,7 @@ export function createFormClassExploitTasks(
       throw new TaskFormationModelError({
         message: error.message,
         retryable: error.retryable,
+        credentialRejected: error.credentialRejected,
         ...(error.fallbackReason !== undefined && { fallbackReason: error.fallbackReason }),
         metrics,
       });

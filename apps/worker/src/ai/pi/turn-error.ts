@@ -35,9 +35,12 @@ export function providerTurnError(message: AssistantMessage, label: string, cont
   return error;
 }
 
+/** Raw stop reasons that mean a refusal: Anthropic's, and the one OpenAI-compatible servers send. */
+const REFUSAL_STOP_REASONS: ReadonlySet<string> = new Set(['refusal', 'content_filter']);
+
 /** Whether the provider refused the turn. pi reports a refusal as an errored turn and keeps the raw stop reason. */
 export function isRefusal(message: AssistantMessage): boolean {
-  return message.stopReason === 'error' && message.rawStopReason === 'refusal';
+  return message.stopReason === 'error' && REFUSAL_STOP_REASONS.has(message.rawStopReason ?? '');
 }
 
 /** One diagnostic entry reduced to bounded, non-prose tokens. */

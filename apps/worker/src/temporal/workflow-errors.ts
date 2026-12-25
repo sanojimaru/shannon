@@ -19,6 +19,7 @@ import {
   WORKFLOW_FAILURE_HINTS,
   type WorkflowFailureType,
 } from '../types/workflow-failures.js';
+import type { AgenticSastState } from './shared.js';
 
 /** Maps a failure type to an ErrorCode; types without a natural code are left out. */
 const ERROR_TYPE_TO_CODE: Readonly<Partial<Record<WorkflowFailureType, ErrorCode>>> = {
@@ -87,6 +88,27 @@ export function classifyWorkflowFailure(error: unknown): WorkflowFailure | undef
     current = (current as { cause?: unknown }).cause;
   }
   return failure;
+}
+
+/** Whether a failure was caused by the provider rejecting the credential, wherever it surfaced. */
+export function isCredentialFailure(error: unknown): boolean {
+  return classifyWorkflowFailure(error)?.type === 'AuthenticationError';
+}
+
+/** Capella reports a rejected credential as its provider category or as its own machine code. */
+const CAPELLA_CREDENTIAL_CODES: ReadonlySet<string> = new Set(['authentication', 'AUTHENTICATION']);
+
+/**
+ * Whether agentic SAST lost its credential, including when it recovered by exporting the findings
+ * of an earlier stage. Such a run is incomplete in a way that a resume with a valid credential
+ * repairs, so its findings must not be published as final.
+ */
+export function capellaLostCredential(agenticSast: AgenticSastState): boolean {
+  if (agenticSast.status === 'failed') return CAPELLA_CREDENTIAL_CODES.has(agenticSast.errorCode ?? '');
+  if (agenticSast.status === 'succeeded') {
+    return CAPELLA_CREDENTIAL_CODES.has(agenticSast.recoveredFailure?.errorCode ?? '');
+  }
+  return false;
 }
 
 export function terminalFailureDetails(failure: WorkflowFailure): TerminalFailureDetails {

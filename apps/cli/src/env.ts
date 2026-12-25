@@ -54,6 +54,8 @@ function providerForwardVars(providerId: string): readonly string[] {
   if (!isCuratedProvider(providerId)) return [];
   // The bearer token stays on the host when a credential that outranks it is set.
   const [bearer, ...outranking] = [...PROVIDER_API_KEY_ENV[providerId]].reverse();
+  // The generic key outranks it only while one model runs everything, as in the worker.
+  if (!exploitModelConfigured()) outranking.push(GENERIC_API_KEY_ENV);
   const skipBearer = bearer === ANTHROPIC_BEARER_TOKEN_ENV && outranking.some((name) => Boolean(process.env[name]));
   const keyVars = PROVIDER_API_KEY_ENV[providerId].filter((name) => !skipBearer || name !== bearer);
   return [...keyVars, ...PROVIDER_EXTRA_ENV[providerId]];

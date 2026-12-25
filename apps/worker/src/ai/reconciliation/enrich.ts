@@ -56,7 +56,12 @@ export class SastEnrichmentInputError extends ReconciliationError {
 export class SastEnrichmentModelError extends ReconciliationError {
   readonly metrics: StageMetrics;
 
-  constructor(message: string, metrics: StageMetrics, retryable = true) {
+  constructor(
+    message: string,
+    metrics: StageMetrics,
+    retryable = true,
+    readonly credentialRejected = false,
+  ) {
     super(message, retryable, 'SastEnrichmentModelError');
     this.metrics = metrics;
   }
@@ -352,7 +357,12 @@ export function createEnrichClassSastObservations<TModelContext>(
 
     if (outcome.status === 'aborted') throw new SastEnrichmentCancelledError();
     if (outcome.status === 'failed') {
-      throw new SastEnrichmentModelError(outcome.message, { ...metrics }, !outcome.terminal);
+      throw new SastEnrichmentModelError(
+        outcome.message,
+        { ...metrics },
+        !outcome.terminal,
+        outcome.credentialRejected,
+      );
     }
 
     // 6. Pair by the code-owned id and account for every returned and sent element.

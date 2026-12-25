@@ -100,7 +100,8 @@ export const SAFE_WORKFLOW_FAILURE_MESSAGES: Readonly<Record<WorkflowFailureType
 
 /** A type earns a hint only when the reader has a next step to take. */
 export const WORKFLOW_FAILURE_HINTS: Readonly<Partial<Record<WorkflowFailureType, string>>> = Object.freeze({
-  AuthenticationError: "Verify the selected provider's API key is valid and not expired.",
+  AuthenticationError:
+    "Verify the selected provider's API key is valid and not expired. If you use ANTHROPIC_AUTH_TOKEN, get a new token and re-run the same -w to continue the scan.",
   ModelNotFoundError: 'Check SHANNON_AI_MODEL against pi.dev/models, or supply the model with --models-config.',
   ModelConfigError: 'Check the --models-config file parses and matches pi’s models.json schema.',
   ConfigurationError: 'Check your CONFIG file path and contents.',

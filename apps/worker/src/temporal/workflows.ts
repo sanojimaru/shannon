@@ -89,9 +89,11 @@ import {
 } from './shared.js';
 import { toWorkflowSummary } from './summary-mapper.js';
 import {
+  capellaLostCredential,
   classifyErrorCode,
   classifyWorkflowFailure,
   formatWorkflowError,
+  isCredentialFailure,
   terminalFailureDetails,
 } from './workflow-errors.js';
 
@@ -220,11 +222,13 @@ const REPORT_COMPACTION_FAILURE = 'Report findings could not be compacted.';
 /**
  * The single Capella outcome every vulnerability class joins on. Agentic SAST overlaps the
  * pentest, so its result is settled once and read by all five classes: a usable SARIF, no
- * SARIF, or the original cancellation that every waiter rethrows unchanged.
+ * SARIF, or an error every waiter stops on: the original cancellation, or a rejected credential,
+ * after which no class may publish results that lack the missing findings.
  */
 type CapellaSettlement =
   | { readonly outcome: 'settled'; readonly sarif?: SarifRef }
-  | { readonly outcome: 'cancelled'; readonly error: unknown };
+  | { readonly outcome: 'cancelled'; readonly error: unknown }
+  | { readonly outcome: 'credential_rejected'; readonly error: unknown };
 
 /** Walk a rejection's `.cause` chain into an array, deduped and depth-bounded against a cycle. */
 function failureChain(error: unknown): unknown[] {
@@ -794,7 +798,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       // The class joins the shared Capella outcome here: reconciliation needs the settled
       // SARIF, and every class awaits the same promise, so no class waits on another class.
       const settled = await capella;
-      if (settled.outcome === 'cancelled') throw settled.error;
+      if (settled.outcome !== 'settled') throw settled.error;
 
       reconciliationStarted = true;
       await reconcileClass(vulnType, settled.sarif);
@@ -824,7 +828,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       };
     } catch (error) {
       if (hasCancellationInCauseChain(error)) throw error;
-      if (classifyWorkflowFailure(error)?.type === 'AuthenticationError') credentialFailure ??= error;
+      if (isCredentialFailure(error)) credentialFailure ??= error;
       const message =
         reconciliationStarted && !reconciliationCompleted ? CLASS_RECONCILIATION_FAILURE : CLASS_PIPELINE_FAILURE;
       if (reconciliationStarted && !reconciliationCompleted) {
@@ -872,7 +876,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     return results;
   }
 
-  /** The first class failure caused by a rejected credential, which no other class can outrun. */
+  /** The first failure caused by a rejected credential, from any lane or from agentic SAST. */
   let credentialFailure: unknown;
 
   function aggregatePipelineResults(results: PromiseSettledResult<VulnExploitPipelineResult>[]): void {
@@ -1056,6 +1060,14 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
   async function settleCapella(): Promise<CapellaSettlement> {
     try {
       const sarif = await runCapella();
+      if (capellaLostCredential(state.agenticSast)) {
+        const error = ApplicationFailure.nonRetryable(
+          'Agentic SAST stopped because the provider rejected the credential.',
+          failureType('AuthenticationError'),
+        );
+        credentialFailure ??= error;
+        return { outcome: 'credential_rejected', error };
+      }
       if (sarif === undefined) return { outcome: 'settled' };
       return { outcome: 'settled', sarif };
     } catch (error) {
@@ -1149,6 +1161,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       applyDurableSummary(persisted);
     } catch (error) {
       if (hasCancellationInCauseChain(error)) throw error;
+      if (isCredentialFailure(error)) credentialFailure ??= error;
       const message = reconciliationCompleted ? MISCELLANEOUS_PIPELINE_FAILURE : CLASS_RECONCILIATION_FAILURE;
       if (!reconciliationCompleted) {
         state.failedReconciliations.push({ vulnerabilityClass: 'miscellaneous', error: message });
@@ -1171,6 +1184,8 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
   async function runMiscellaneousExploitLane(capella: Promise<CapellaSettlement>): Promise<void> {
     const settled = await capella;
     if (settled.outcome === 'cancelled') throw settled.error;
+    // The scan stops once the lanes settle, so this lane leaves its class for the resume.
+    if (settled.outcome === 'credential_rejected') return;
     if (settled.sarif !== undefined) await runMiscellaneousPipeline(settled.sarif);
   }
 
@@ -1439,7 +1454,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       capellaSettlement = settlement;
       if (input.maxConcurrency !== undefined) {
         const settled = await settlement;
-        if (settled.outcome === 'cancelled') throw settled.error;
+        if (settled.outcome !== 'settled') throw settled.error;
       }
       await runSequentialPhase('pre-recon', 'pre-recon', a.runPreReconAgent);
       await runSequentialPhase('recon', 'recon', a.runReconAgent);
