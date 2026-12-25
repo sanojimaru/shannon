@@ -379,6 +379,7 @@ export function renderSarif(data: ReportData, options: SarifOptions): string {
           target: report_meta.target,
           assessmentDate: report_meta.assessment_date,
           ...(report_meta.model && { model: report_meta.model }),
+          ...(report_meta.exploit_model && { exploitModel: report_meta.exploit_model }),
         },
       },
     ],

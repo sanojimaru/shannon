@@ -103,6 +103,12 @@ function workflowFailureReference(failure: WorkflowFailure): string {
 const WORKFLOW_PHASE_SET = new Set<string>(WORKFLOW_PHASES);
 const AGENT_NAME_SET = new Set<string>(ALL_AGENTS);
 
+/** Hints name SHANNON_AI_MODEL; a failure attributed to the exploit model points at its own variable. */
+function hintForModelRole(hint: string, checkCode: string | undefined): string {
+  if (!checkCode?.startsWith('exploit-model')) return hint;
+  return hint.replaceAll('SHANNON_AI_MODEL', 'SHANNON_AI_EXPLOIT_MODEL');
+}
+
 /**
  * Format a structured, closed-field error string from workflow catch context.
  * Segments are delimited by | for multi-line rendering by WorkflowLogger.
@@ -133,7 +139,7 @@ export function formatWorkflowError(
 
   segments.push(SAFE_WORKFLOW_FAILURE_MESSAGES[failure.type]);
   const hint = WORKFLOW_FAILURE_HINTS[failure.type];
-  if (hint) segments.push(`Hint: ${hint}`);
+  if (hint) segments.push(`Hint: ${hintForModelRole(hint, failure.checkCode)}`);
   segments.push(`Reference code: ${workflowFailureReference(failure)}`);
   return segments.join('|');
 }

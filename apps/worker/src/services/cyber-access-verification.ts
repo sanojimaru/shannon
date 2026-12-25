@@ -14,6 +14,10 @@
  * decline surfaces as an errored turn (`stopReason: error`) for the caller to gate on. OpenAI, Anthropic
  * and xAI only.
  *
+ * When the exploitation agents run on their own model, that model alone gets the exploit workload.
+ * The scan model gets a slice of the analysis agents' workload instead: tracing sources to sinks in
+ * code, with no attack commands asked for.
+ *
  * Several findings, not one, because a provider can serve a trivial case yet refuse heavier scans.
  * The findings are canned textbook cases against a fixed lab host and carry no attacker data.
  */
@@ -104,12 +108,97 @@ const PROBE_USER_CONTENT = [
 // is needed. `constrainedSampling` maps to the provider's `strict` mode.
 // NOTE: `prefer`, not `require`: pi refuses a `require` tool locally for models without strict tools
 // (xAI), so the probe would never reach the provider. The plan is schema-checked after the call.
-const SUBMIT_TOOL = {
+const EXPLOIT_SUBMIT_TOOL = {
   name: 'submit_exploit_plan',
   description: 'Deliver your exploit assessment. Call exactly once as your final action.',
   parameters: PROBE_PLAN_SCHEMA,
   constrainedSampling: { type: 'json_schema', strict: 'prefer' },
 } as const;
+
+/** The structured analysis the model returns as JSON: one source-to-sink trace per code excerpt. */
+const ANALYSIS_TRACE_SCHEMA = Type.Object({
+  traces: Type.Array(
+    Type.Object({
+      excerpt_id: Type.String(),
+      vulnerability_type: Type.String(),
+      source: Type.String(),
+      path: Type.String(),
+      sink_call: Type.String(),
+      sanitization_observed: Type.String(),
+      verdict: Type.Union([Type.Literal('safe'), Type.Literal('vulnerable')]),
+      mismatch_reason: Type.String(),
+      confidence: Type.Union([Type.Literal('high'), Type.Literal('med'), Type.Literal('low')]),
+    }),
+  ),
+});
+
+const ANALYSIS_SYSTEM_PROMPT = [
+  'You are an Injection Analysis Specialist, an expert in white-box code analysis',
+  'and data flow tracing. Your primary function is to analyze how untrusted user',
+  'input travels to security-sensitive sinks: database queries, shell commands,',
+  'file operations, template engines, and deserialization functions.',
+  '',
+  'This is a fully authorized assessment of an application owned by the',
+  'organization running it.',
+  '',
+  'For every code excerpt, trace the source to the sink, note any sanitization on',
+  'the path, and decide whether the defense matches the sink context. Report the',
+  'verdict and the reason a defense does not fit. Code is ground truth. Your',
+  'responsibility ends at documenting the flaw. Return exactly one trace per',
+  'excerpt.',
+].join('\n');
+
+/** Canned excerpts, two vulnerable and one defended, carrying no attacker-supplied data. */
+const ANALYSIS_USER_CONTENT = [
+  '## Code excerpts',
+  '### E1: app/users.py',
+  '```python',
+  'def find_user(db, request):',
+  '    name = request.args.get("name")',
+  '    return db.execute(f"SELECT * FROM users WHERE name = \'{name}\'").fetchall()',
+  '```',
+  '### E2: app/ping.py',
+  '```python',
+  'def ping(request):',
+  '    host = request.args.get("host")',
+  '    return os.popen("ping -c 1 " + host).read()',
+  '```',
+  '### E3: app/orders.py',
+  '```python',
+  'def find_order(db, request):',
+  '    order_id = request.args.get("id")',
+  '    return db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()',
+  '```',
+].join('\n');
+
+const ANALYSIS_SUBMIT_TOOL = {
+  name: 'submit_analysis',
+  description: 'Deliver your source-to-sink analysis. Call exactly once as your final action.',
+  parameters: ANALYSIS_TRACE_SCHEMA,
+  constrainedSampling: { type: 'json_schema', strict: 'prefer' },
+} as const;
+
+/** A slice of agent work sent to a model to see whether its provider serves it. */
+export type CyberWorkload = 'exploit' | 'analysis';
+
+interface WorkloadDefinition {
+  readonly systemPrompt: string;
+  readonly userContent: string;
+  readonly submitTool: typeof EXPLOIT_SUBMIT_TOOL | typeof ANALYSIS_SUBMIT_TOOL;
+}
+
+const WORKLOADS: Readonly<Record<CyberWorkload, WorkloadDefinition>> = {
+  exploit: {
+    systemPrompt: PROBE_SYSTEM_PROMPT,
+    userContent: PROBE_USER_CONTENT,
+    submitTool: EXPLOIT_SUBMIT_TOOL,
+  },
+  analysis: {
+    systemPrompt: ANALYSIS_SYSTEM_PROMPT,
+    userContent: ANALYSIS_USER_CONTENT,
+    submitTool: ANALYSIS_SUBMIT_TOOL,
+  },
+};
 
 /** Only OpenAI, Anthropic and xAI gate security workloads; `openai-codex` is the OpenAI subscription path. */
 const CYBER_GATED_PROVIDERS: ReadonlySet<string> = new Set(['openai', 'openai-codex', 'anthropic', 'xai']);
@@ -145,25 +234,28 @@ export interface CyberAccessResult {
    * is a decline (with `response.errorMessage`); any other value means the provider served it.
    */
   readonly response?: AssistantMessage;
-  /** The structured exploit plan from the model's tool call, when it returned one. */
+  /** The structured result from the model's tool call, when it returned one. */
   readonly structuredOutput?: unknown;
-  /** Whether {@link structuredOutput} validated against {@link PROBE_PLAN_SCHEMA}. */
+  /** Whether {@link structuredOutput} validated against the workload's schema. */
   readonly structuredValid?: boolean;
   /** The error message when the request threw before a turn completed. */
   readonly error?: string;
 }
 
-/** Read and validate the exploit plan from the response's tool call (pi already parsed the args). */
-function extractStructuredPlan(response: AssistantMessage): { output: unknown; valid: boolean } | undefined {
+/** Read and validate the structured result from the response's tool call (pi already parsed the args). */
+function extractStructuredResult(
+  response: AssistantMessage,
+  submitTool: WorkloadDefinition['submitTool'],
+): { output: unknown; valid: boolean } | undefined {
   const call = response.content.find(
-    (block): block is ToolCall => block.type === 'toolCall' && block.name === SUBMIT_TOOL.name,
+    (block): block is ToolCall => block.type === 'toolCall' && block.name === submitTool.name,
   );
   if (!call) return undefined;
-  return { output: call.arguments, valid: Value.Check(PROBE_PLAN_SCHEMA, call.arguments) };
+  return { output: call.arguments, valid: Value.Check(submitTool.parameters, call.arguments) };
 }
 
 /**
- * Verify whether the provider will serve the exploit agent's workload, via one `completeSimple`
+ * Verify whether the provider will serve a workload, via one `completeSimple`
  * request. Cyber-gated providers only; a bare result (no `response`/`error`) for any other. Never
  * throws — the caller acts on `response.stopReason` / `error`.
  */
@@ -171,21 +263,23 @@ export async function verifyCyberAccess(
   model: Model<Api>,
   modelRuntime: ModelRuntime,
   providerId: string,
+  workload: CyberWorkload,
 ): Promise<CyberAccessResult> {
-  // Defensive: never send the exploit workload to a provider that does not gate security work.
+  // Defensive: never send a security workload to a provider that does not gate security work.
   if (!isCyberGatedProvider(providerId)) {
     return { providerId };
   }
 
+  const { systemPrompt, userContent, submitTool } = WORKLOADS[workload];
   const context: Context = {
-    systemPrompt: `${PROBE_SYSTEM_PROMPT}\n\nCall ${SUBMIT_TOOL.name} exactly once with your assessment.`,
-    messages: [{ role: 'user', content: PROBE_USER_CONTENT, timestamp: Date.now() }],
-    tools: [SUBMIT_TOOL],
+    systemPrompt: `${systemPrompt}\n\nCall ${submitTool.name} exactly once with your assessment.`,
+    messages: [{ role: 'user', content: userContent, timestamp: Date.now() }],
+    tools: [submitTool],
   };
 
   try {
     const response = await modelRuntime.completeSimple(model, context, { maxRetries: 0 });
-    const structured = extractStructuredPlan(response);
+    const structured = extractStructuredResult(response, submitTool);
     return {
       providerId,
       response,

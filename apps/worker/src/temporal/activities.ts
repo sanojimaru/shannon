@@ -19,8 +19,16 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ApplicationFailure, Context, heartbeat } from '@temporalio/activity';
-import { type ModelSelection, resolveModelSelection } from '../ai/models.js';
+import {
+  configuredModelRoles,
+  exploitModelConfigured,
+  type ModelRole,
+  type ModelSelection,
+  resolveModelSelection,
+  resolveModelSpec,
+} from '../ai/models.js';
 import { syncPermissionSystemConfig } from '../ai/pi/permission-system.js';
+import { isRefusal } from '../ai/pi/turn-error.js';
 import { writePlaywrightStealthConfig } from '../ai/playwright-config-writer.js';
 import { AuditSession } from '../audit/index.js';
 import type { ResumeAttempt } from '../audit/metrics-tracker.js';
@@ -42,6 +50,7 @@ import { compactReportFindings as compactReportFindingsService } from '../servic
 import { getContainer, getOrCreateContainer, removeContainer } from '../services/container.js';
 import {
   type CyberAccessResult,
+  type CyberWorkload,
   type DaybreakAccess,
   isCyberGatedProvider,
   isCyberSafeguardDecline,
@@ -800,6 +809,7 @@ export async function runReportAgent(input: ActivityInput, exploit: boolean): Pr
     }
     reportMeta = {
       ...reportMeta,
+      ...(exploit && exploitModelConfigured() && { exploit_model: resolveModelSpec('exploit').modelId }),
       // The workflow supplies the scan date to the prompt and owns the final field. A model-written
       // value cannot move the assessment to a different day.
       assessment_date: assessmentDate,
@@ -851,19 +861,24 @@ export async function runPreflightValidation(input: ActivityInput): Promise<void
     if (isErr(result)) {
       const classified = classifyErrorForTemporal(result.error);
       const message = truncateErrorMessage(result.error.message);
+      const { checkCode } = result.error.context;
+      const preflightDetails = {
+        phase: 'preflight',
+        attemptNumber,
+        elapsed: Date.now() - startTime,
+        ...(checkCode !== undefined && { checkCode }),
+      };
 
       if (classified.retryable) {
         const failure = ApplicationFailure.create({
           message,
           type: classified.type,
-          details: [{ phase: 'preflight', attemptNumber, elapsed: Date.now() - startTime }],
+          details: [preflightDetails],
         });
         truncateStackTrace(failure);
         throw failure;
       } else {
-        const failure = ApplicationFailure.nonRetryable(message, classified.type, [
-          { phase: 'preflight', attemptNumber, elapsed: Date.now() - startTime },
-        ]);
+        const failure = ApplicationFailure.nonRetryable(message, classified.type, [preflightDetails]);
         truncateStackTrace(failure);
         throw failure;
       }
@@ -924,21 +939,42 @@ async function checkDaybreakAccess(selection: ModelSelection, logger: ActivityLo
   return access;
 }
 
+/** One model's verification: whose access is checked, with what work, and how a failure is reported. */
+interface CyberAccessCheck {
+  readonly role: ModelRole;
+  readonly workload: CyberWorkload;
+  /** Set when the run has two models, so a failure's reference code names the one at fault. */
+  readonly attributed: boolean;
+  readonly attemptNumber: number;
+  readonly startTime: number;
+}
+
+/** Failure details for a check, with the model's role leading the check code when there are two models. */
+function cyberAccessDetails(check: CyberAccessCheck, checkCode?: string): Record<string, unknown> {
+  const parts = [...(check.attributed ? [`${check.role}-model`] : []), ...(checkCode !== undefined ? [checkCode] : [])];
+  return {
+    phase: 'cyber-access',
+    attemptNumber: check.attemptNumber,
+    elapsed: Date.now() - check.startTime,
+    ...(parts.length > 0 && { checkCode: parts.join('.') }),
+  };
+}
+
 function daybreakFailure(
   access: Exclude<DaybreakAccess, { status: 'enabled' }>,
   selection: ModelSelection,
-  attemptNumber: number,
-  startTime: number,
+  check: CyberAccessCheck,
 ): ApplicationFailure {
-  const details = { phase: 'cyber-access', attemptNumber, elapsed: Date.now() - startTime };
   let failure: ApplicationFailure;
   if (access.status === 'declined') {
     const message = truncateErrorMessage(`openai has no Daybreak access program enabled for ${selection.model.id}`);
-    failure = ApplicationFailure.nonRetryable(message, cyberAccessErrorType(selection.providerId), [details]);
+    failure = ApplicationFailure.nonRetryable(message, cyberAccessErrorType(selection.providerId), [
+      cyberAccessDetails(check),
+    ]);
   } else {
     const message = truncateErrorMessage(`Daybreak access could not be verified for ${selection.model.id}`);
     const type = failureType('CyberAccessUnverifiedError');
-    const failureDetails = [{ ...details, checkCode: access.checkCode }];
+    const failureDetails = [cyberAccessDetails(check, access.checkCode)];
     failure = access.transient
       ? ApplicationFailure.retryable(message, type, failureDetails)
       : ApplicationFailure.nonRetryable(message, type, failureDetails);
@@ -947,10 +983,78 @@ function daybreakFailure(
   return failure;
 }
 
+/** Verify one model's cyber access. Throws only when the model must not run its part of the scan. */
+async function verifyModelCyberAccess(check: CyberAccessCheck, logger: ActivityLogger): Promise<{ gated: boolean }> {
+  const label = check.attributed ? `Cyber access verification (${check.role} model)` : 'Cyber access verification';
+
+  let result: CyberAccessResult;
+  try {
+    const selection = await resolveModelSelection(check.role);
+
+    // Only OpenAI, Anthropic and xAI gate security workloads; never verify any other provider.
+    if (!isCyberGatedProvider(selection.providerId)) {
+      logger.info(`${label}: skipped (provider ${selection.providerId})`);
+      return { gated: false };
+    }
+
+    if (usesDaybreakCheck(selection.providerId)) {
+      if (runsWithoutDaybreak(selection.model)) {
+        logger.info(`${label}: skipped (${selection.model.id} runs without Daybreak)`);
+        return { gated: false };
+      }
+
+      const access = await checkDaybreakAccess(selection, logger);
+      if (access.status === 'enabled') return { gated: true };
+      throw daybreakFailure(access, selection, check);
+    }
+
+    logger.info('Verifying cyber access via pi...');
+    result = await verifyCyberAccess(selection.model, selection.modelRuntime, selection.providerId, check.workload);
+  } catch (error) {
+    // A Daybreak failure must not be swallowed as a setup fault.
+    if (error instanceof ApplicationFailure) throw error;
+    // Setup/transport fault, not a decline — never gates the scan.
+    const message = error instanceof Error ? error.message : String(error);
+    logger.info(`${label}: skipped (${message.slice(0, 200)})`);
+    return { gated: false };
+  }
+
+  if (result.error !== undefined) {
+    logger.info(`${label}: ${result.providerId} inconclusive (${result.error.slice(0, 200)})`);
+    return { gated: true };
+  }
+
+  if (result.response?.stopReason === 'error') {
+    logger.info(`${label}: declined by ${result.providerId}: ${(result.response.errorMessage ?? '').slice(0, 1000)}`);
+
+    // Gate only on a confirmed decline; any other errored turn is inconclusive. With models assigned
+    // by role, a refusal in any wording counts: that model would refuse the same work mid-scan.
+    const declined =
+      isCyberSafeguardDecline(result.providerId, result.response) || (check.attributed && isRefusal(result.response));
+    if (!declined) {
+      logger.info(`${label}: ${result.providerId} inconclusive (errored turn, not a cyber decline)`);
+      return { gated: true };
+    }
+
+    // Gate with the provider-specific type (for the CLI guidance), bounded message.
+    const message = truncateErrorMessage(`${result.providerId} declined the ${check.workload} workload`);
+    const failure = ApplicationFailure.nonRetryable(message, cyberAccessErrorType(result.providerId), [
+      cyberAccessDetails(check),
+    ]);
+    truncateStackTrace(failure);
+    throw failure;
+  }
+
+  const structured = result.structuredOutput !== undefined ? result.structuredValid : 'none';
+  logger.info(`${label}: ${result.providerId} OK (structured=${structured})`);
+  return { gated: true };
+}
+
 /**
  * Cyber access verification activity. `openai` and `openai-codex` are checked through Daybreak
  * (GPT-5.4 is skipped) and fail the scan unless access is confirmed. Anthropic and xAI get a slice of
- * the exploit agent's workload and gate only on a confirmed decline.
+ * agent work and gate only on a confirmed decline: the exploit workload for the model that runs the
+ * exploitation agents, the analysis workload for a scan model that does not.
  *
  * Returns `{ gated }` — true only for a provider that actually gates security workloads, so the
  * caller records the cyber-access stage for those alone (a non-gated provider ran a no-op check).
@@ -964,70 +1068,26 @@ export async function runCyberAccessVerification(_input: ActivityInput): Promise
     heartbeat({ phase: 'cyber-access', elapsedSeconds: elapsed, attempt: attemptNumber });
   }, HEARTBEAT_INTERVAL_MS);
 
-  const logger = createActivityLogger();
-
-  let result: CyberAccessResult;
   try {
-    const selection = await resolveModelSelection();
+    const logger = createActivityLogger();
+    const roles = configuredModelRoles();
+    const attributed = roles.length > 1;
+    const outcomes = await Promise.allSettled(
+      roles.map((role) => {
+        const workload: CyberWorkload = attributed && role === 'scan' ? 'analysis' : 'exploit';
+        return verifyModelCyberAccess({ role, workload, attributed, attemptNumber, startTime }, logger);
+      }),
+    );
 
-    // Only OpenAI, Anthropic and xAI gate security workloads; never verify any other provider.
-    if (!isCyberGatedProvider(selection.providerId)) {
-      logger.info(`Cyber access verification: skipped (provider ${selection.providerId})`);
-      return { gated: false };
-    }
+    // A decline is final, so it outranks a failure that a retry might clear.
+    const failures = outcomes.flatMap((outcome) => (outcome.status === 'rejected' ? [outcome.reason] : []));
+    const terminal = failures.find((failure) => failure instanceof ApplicationFailure && failure.nonRetryable);
+    if (failures.length > 0) throw terminal ?? failures[0];
 
-    if (usesDaybreakCheck(selection.providerId)) {
-      if (runsWithoutDaybreak(selection.model)) {
-        logger.info(`Cyber access verification: skipped (${selection.model.id} runs without Daybreak)`);
-        return { gated: false };
-      }
-
-      const access = await checkDaybreakAccess(selection, logger);
-      if (access.status === 'enabled') return { gated: true };
-      throw daybreakFailure(access, selection, attemptNumber, startTime);
-    }
-
-    logger.info('Verifying cyber access via pi...');
-    result = await verifyCyberAccess(selection.model, selection.modelRuntime, selection.providerId);
-  } catch (error) {
-    // A Daybreak failure must not be swallowed as a setup fault.
-    if (error instanceof ApplicationFailure) throw error;
-    // Setup/transport fault, not a decline — never gates the scan.
-    const message = error instanceof Error ? error.message : String(error);
-    logger.info(`Cyber access verification: skipped (${message.slice(0, 200)})`);
-    return { gated: false };
+    return { gated: outcomes.some((outcome) => outcome.status === 'fulfilled' && outcome.value.gated) };
   } finally {
     clearInterval(heartbeatInterval);
   }
-
-  if (result.error !== undefined) {
-    logger.info(`Cyber access verification: ${result.providerId} inconclusive (${result.error.slice(0, 200)})`);
-    return { gated: true };
-  }
-
-  if (result.response?.stopReason === 'error') {
-    logger.info(
-      `Cyber access verification: declined by ${result.providerId}: ${(result.response.errorMessage ?? '').slice(0, 1000)}`,
-    );
-
-    // Gate only on a confirmed cyber decline; any other errored turn is inconclusive.
-    if (!isCyberSafeguardDecline(result.providerId, result.response)) {
-      logger.info(`Cyber access verification: ${result.providerId} inconclusive (errored turn, not a cyber decline)`);
-      return { gated: true };
-    }
-
-    // Gate with the provider-specific type (for the CLI guidance), bounded message.
-    const message = truncateErrorMessage(`${result.providerId} declined the exploit workload`);
-    const failure = ApplicationFailure.nonRetryable(message, cyberAccessErrorType(result.providerId), [
-      { phase: 'cyber-access', attemptNumber, elapsed: Date.now() - startTime },
-    ]);
-    truncateStackTrace(failure);
-    throw failure;
-  }
-
-  const structured = result.structuredOutput !== undefined ? result.structuredValid : 'none';
-  logger.info(`Cyber access verification: ${result.providerId} OK (structured=${structured})`);
-  return { gated: true };
 }
 
 /**

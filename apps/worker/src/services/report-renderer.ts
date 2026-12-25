@@ -30,6 +30,8 @@ export interface ReportMeta {
   readonly executive_summary: string;
   readonly exploit?: boolean;
   readonly model?: string;
+  /** Present only when the exploitation agents ran on a separately configured model. */
+  readonly exploit_model?: string;
   /** Added deterministically during finalization; model-authored values are ignored. */
   readonly coverage?: ReportCoverage;
 }
@@ -265,6 +267,9 @@ export function renderReport(data: ReportData): string {
   sections.push(`- Assessment Status: ${coverage.status === 'partial' ? 'Completed with limitations' : 'Complete'}`);
   if (report_meta.model) {
     sections.push(`- Model: ${report_meta.model}`);
+  }
+  if (report_meta.exploit_model) {
+    sections.push(`- Exploitation Model: ${report_meta.exploit_model}`);
   }
   sections.push('');
   sections.push(report_meta.executive_summary);

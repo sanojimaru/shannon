@@ -824,6 +824,7 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       };
     } catch (error) {
       if (hasCancellationInCauseChain(error)) throw error;
+      if (classifyWorkflowFailure(error)?.type === 'AuthenticationError') credentialFailure ??= error;
       const message =
         reconciliationStarted && !reconciliationCompleted ? CLASS_RECONCILIATION_FAILURE : CLASS_PIPELINE_FAILURE;
       if (reconciliationStarted && !reconciliationCompleted) {
@@ -870,6 +871,9 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
     await Promise.allSettled(inFlight);
     return results;
   }
+
+  /** The first class failure caused by a rejected credential, which no other class can outrun. */
+  let credentialFailure: unknown;
 
   function aggregatePipelineResults(results: PromiseSettledResult<VulnExploitPipelineResult>[]): void {
     const cancelled = results.find(
@@ -1458,6 +1462,9 @@ export async function pentestPipeline(input: PipelineInput): Promise<PipelineSta
       // The miscellaneous lane only rejects on cancellation, which must propagate.
       const miscellaneousResult = laneResults[laneResults.length - 1];
       if (miscellaneousResult?.status === 'rejected') throw miscellaneousResult.reason;
+      // Stop here under the credential's own name: reporting needs the same credential, and an
+      // unstarted report lets a resume retry the failed classes from their checkpoints.
+      if (credentialFailure !== undefined) throw credentialFailure;
       aggregatePipelineResults(laneResults.slice(0, -1) as PromiseSettledResult<VulnExploitPipelineResult>[]);
       if (state.failedPipelines.length > 0) {
         activityInput.failedClasses = state.failedPipelines.map((failure) => failure.vulnType);

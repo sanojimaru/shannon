@@ -15,7 +15,7 @@
  * 1. Repository path exists and is a directory
  * 2. Config file parses and validates (if provided)
  * 3. code_path rules match real entries in the repo (filesystem only)
- * 4. Credentials validate via a minimal pi session against the run's own model
+ * 4. Credentials validate via a minimal pi session against each model the run uses
  * 5. Target URL resolves, is not link-local (cloud metadata), and is reachable (DNS + HTTP)
  */
 
@@ -37,15 +37,20 @@ import {
 import { glob } from 'zx';
 import {
   type CuratedProviderId,
+  configuredModelRoles,
   createModelRuntime,
   GENERIC_API_KEY_ENV,
+  MODEL_ROLE_ENV,
+  type ModelRole,
   type ModelSpec,
+  modelPairConflict,
   modelsConfigPath,
   PI_CATALOG_URL,
   piAuthPresent,
   resolveModel,
+  resolveModelCredentials,
   resolveModelSpec,
-  resolveProviderCredentials,
+  usesAnthropicBearerToken,
 } from '../ai/models.js';
 import { PI_RETRY_SETTINGS } from '../ai/pi/retry-settings.js';
 import { providerTurnError } from '../ai/pi/turn-error.js';
@@ -284,7 +289,7 @@ async function probeCredentialsWithPi(
 
 /** Credential env var a curated provider reads, for "credential missing" messages. */
 const PROVIDER_CREDENTIAL_HINT: Readonly<Record<CuratedProviderId, string>> = {
-  anthropic: 'ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN)',
+  anthropic: 'ANTHROPIC_API_KEY (or CLAUDE_CODE_OAUTH_TOKEN, or ANTHROPIC_AUTH_TOKEN)',
   openai: 'OPENAI_API_KEY',
   xai: 'XAI_API_KEY',
   'amazon-bedrock': 'AWS_BEARER_TOKEN_BEDROCK and AWS_REGION',
@@ -301,16 +306,37 @@ function describeAuth(providerId: string, baseUrl: string | undefined): string {
   if (baseUrl) return `custom endpoint (${baseUrl})`;
   if (piAuthPresent()) return `${providerId} credentials from pi auth.json`;
   if (providerId === 'amazon-bedrock') return 'Bedrock bearer token';
+  if (providerId === 'anthropic' && usesAnthropicBearerToken()) return 'anthropic bearer token';
   return `${providerId} API key`;
 }
 
-/** Validate the model selection and its credentials via a minimal pi session. */
-async function validateCredentials(logger: ActivityLogger): Promise<Result<void, PentestError>> {
+/** Validate every model the run uses. A failure names the model at fault when there are two. */
+export async function validateCredentials(logger: ActivityLogger): Promise<Result<void, PentestError>> {
+  const roles = configuredModelRoles();
+  for (const role of roles) {
+    const result = await validateModel(role, logger);
+    if (isErr(result)) {
+      if (roles.length > 1) {
+        logger.error(`${MODEL_ROLE_ENV[role]} failed its preflight check`);
+        result.error.context.checkCode = `${role}-model`;
+      }
+      return result;
+    }
+  }
+  return ok(undefined);
+}
+
+/** Validate one role's model selection and its credentials via a minimal pi session. */
+async function validateModel(role: ModelRole, logger: ActivityLogger): Promise<Result<void, PentestError>> {
   // 1. Resolve the run's model. A malformed spec or unknown provider fails here,
   //    before any scan work begins.
   let spec: ModelSpec;
   try {
-    spec = resolveModelSpec();
+    spec = resolveModelSpec(role);
+    const conflict = modelPairConflict(piAuthPresent());
+    if (conflict !== undefined) {
+      return err(new PentestError(conflict, 'config', false, {}, ErrorCode.CONFIG_VALIDATION_FAILED));
+    }
   } catch (error) {
     return err(
       new PentestError(
@@ -322,17 +348,17 @@ async function validateCredentials(logger: ActivityLogger): Promise<Result<void,
       ),
     );
   }
-  logger.info(`Model: ${spec.providerId}:${spec.modelId}`);
+  logger.info(`${role === 'exploit' ? 'Exploit model' : 'Model'}: ${spec.providerId}:${spec.modelId}`);
 
   // 2. Credential presence. Bedrock needs both AWS_ vars; every other provider
   //    needs one API key.
-  const credentials = resolveProviderCredentials(spec.providerId);
+  const credentials = resolveModelCredentials(role);
 
   // With a mounted pi auth.json the env-var checks don't apply — step 4's probe validates it.
   const isBedrock = spec.providerId === 'amazon-bedrock';
   const missing =
     isBedrock && !piAuthPresent() ? ['AWS_REGION', 'AWS_BEARER_TOKEN_BEDROCK'].filter((n) => !process.env[n]) : [];
-  if (!piAuthPresent() && (missing.length > 0 || (!isBedrock && !credentials.apiKey))) {
+  if (!piAuthPresent() && (missing.length > 0 || (!isBedrock && !credentials.apiKey && !credentials.bearerToken))) {
     return err(
       new PentestError(
         `No credentials found for provider "${spec.providerId}". Set ${credentialHint(spec.providerId)} in .env.`,
@@ -348,10 +374,10 @@ async function validateCredentials(logger: ActivityLogger): Promise<Result<void,
   //    are the easiest to get wrong, since region prefixes and version suffixes differ
   //    per model (`us.anthropic.claude-opus-5` exists, bare `anthropic.` does not).
   //    An id the registry lacks is supplied by --models-config, not guessed at here.
-  const modelRuntime = await createModelRuntime(spec.providerId, credentials.apiKey);
+  const modelRuntime = await createModelRuntime(spec.providerId, credentials);
 
   // A model config that fails to parse or compose leaves pi with an empty or fallback
-  // provider, which would surface below as "model not found" and blame SHANNON_AI_MODEL
+  // provider, which would surface below as "model not found" and blame the model setting
   // for the file's fault. Report the real cause first.
   const modelsConfig = modelsConfigPath();
   if (modelsConfig) {
@@ -374,7 +400,7 @@ async function validateCredentials(logger: ActivityLogger): Promise<Result<void,
   if (!baseModel) {
     return err(
       new PentestError(
-        `Model not found in pi registry: provider="${spec.providerId}" model="${spec.modelId}". Check SHANNON_AI_MODEL — browse valid providers and models at ${PI_CATALOG_URL}. A model the catalogue does not carry can be defined in a model config passed with --models-config.`,
+        `Model not found in pi registry: provider="${spec.providerId}" model="${spec.modelId}". Check ${MODEL_ROLE_ENV[role]} — browse valid providers and models at ${PI_CATALOG_URL}. A model the catalogue does not carry can be defined in a model config passed with --models-config.`,
         'config',
         false,
         { providerId: spec.providerId, modelId: spec.modelId },

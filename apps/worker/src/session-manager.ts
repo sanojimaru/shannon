@@ -6,6 +6,7 @@
 
 import { fs, path } from 'zx';
 
+import type { ModelRole } from './ai/models.js';
 import type { ActivityLogger } from './types/activity-logger.js';
 import type { AgentDefinition, AgentName, AgentValidator, PlaywrightSession, VulnType } from './types/index.js';
 import type { ReconciliationClass } from './types/reconciliation.js';
@@ -141,6 +142,12 @@ export const AGENT_PHASE_MAP: Readonly<Record<AgentName, PhaseName>> = Object.fr
   'miscellaneous-exploit': 'exploitation',
   report: 'reporting',
 });
+
+/** The model role an agent runs under. Runs outside the agent registry (authentication validation) use the scan model. */
+export function modelRoleForAgent(agentName: string | null): ModelRole {
+  const phase = (AGENT_PHASE_MAP as Readonly<Record<string, PhaseName | undefined>>)[agentName ?? ''];
+  return phase === 'exploitation' ? 'exploit' : 'scan';
+}
 
 // Factory function for vulnerability queue validators.
 //

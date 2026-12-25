@@ -1,18 +1,21 @@
 # AI Providers
 
-One model runs the entire scan — pre-recon, recon, vulnerability analysis, exploitation, and reporting. A single setting names both the provider and the model:
+By default, one model runs the entire scan — pre-recon, recon, vulnerability analysis, exploitation, and reporting. A single setting names both the provider and the model:
 
 ```bash
 export SHANNON_AI_MODEL=<provider>:<model-id>
 ```
 
-The provider half decides where the request goes, which credential is used, and which API dialect is spoken. You never configure those separately.
+The provider half decides where the request goes, which credential is used, and which API dialect is spoken. You never configure those separately. To run exploitation on a different model, see [Separate model for exploitation](#separate-model-for-exploitation).
+
+> [!WARNING]
+> **Shannon does not mask secrets before they reach the model.** The username, password, and TOTP secret from your config are written into the prompts of the agents that log in, and whatever the target returns is sent as the agents read it. Use test accounts, and choose providers you may share this data with.
 
 ## Supported providers
 
 | Provider | Value | Credential |
 | --- | --- | --- |
-| Anthropic | `anthropic` | `SHANNON_AI_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`) |
+| Anthropic | `anthropic` | `SHANNON_AI_API_KEY` (or `CLAUDE_CODE_OAUTH_TOKEN`, or [`ANTHROPIC_AUTH_TOKEN`](#short-lived-login-token)) |
 | OpenAI | `openai` | `SHANNON_AI_API_KEY` |
 | xAI | `xai` | `SHANNON_AI_API_KEY` |
 | AWS Bedrock | `amazon-bedrock` | `AWS_REGION` and `AWS_BEARER_TOKEN_BEDROCK` |
@@ -24,7 +27,7 @@ The provider half decides where the request goes, which credential is used, and 
 
 Anthropic, OpenAI, and xAI also accept their native variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`); if one of those is set, it is used instead of `SHANNON_AI_API_KEY`.
 
-Shannon forwards only the selected provider's credential into the scan container. Keys for other providers stay on your machine.
+Shannon forwards only the selected providers' credentials into the scan container. Keys for other providers stay on your machine.
 
 ### Any other provider
 
@@ -65,6 +68,108 @@ npx @keygraph/shannon start -u https://your-app.com -r /path/to/repo --validate-
 ```
 
 The run performs the preflight model checks only — credential and registry resolution for any provider, plus a single cyber-access verification against Anthropic, OpenAI, and xAI that trips the cyber safeguard if your account is not approved — then stops. No pentest or report is produced, and it needs no config. A decline fails the run with the vendor's enrollment link. For xAI, which has no enrollment, the run fails with a note that xAI is unsupported for now.
+
+## Separate model for exploitation
+
+`SHANNON_AI_EXPLOIT_MODEL` hands the exploitation agents, and only those, to a second model. Leave it unset and one model runs the whole scan.
+
+| Setting | What it runs |
+| --- | --- |
+| `SHANNON_AI_EXPLOIT_MODEL` | The six exploitation agents (injection, XSS, auth, authz, SSRF, miscellaneous) and the sub-tasks they start |
+| `SHANNON_AI_MODEL` | Everything else: login validation, pre-recon, recon, vulnerability analysis, Agentic SAST, finding reconciliation, and the report |
+
+For example, Claude for the analysis and a self-hosted model for exploitation:
+
+```bash
+export SHANNON_AI_MODEL=anthropic:claude-opus-5-6
+export ANTHROPIC_API_KEY=your-anthropic-key
+export SHANNON_AI_EXPLOIT_MODEL=llama:<model-id>
+export SHANNON_AI_API_KEY=your-server-key
+./shannon start -u https://example.com -r ./my-repo --models-config ./models.json
+```
+
+```json
+{
+  "providers": {
+    "anthropic": {
+      "models": [
+        {
+          "id": "claude-opus-5-6",
+          "name": "Claude Opus 5.6",
+          "api": "anthropic-messages",
+          "baseUrl": "https://api.anthropic.com",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5 },
+          "contextWindow": 1000000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": { "off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" },
+          "compat": {
+            "forceAdaptiveThinking": true,
+            "supportsTemperature": false,
+            "supportsMidConvoEffort": true,
+            "supportsMidConvoSystemMessages": true,
+            "supportsMidConvoToolChanges": true,
+            "supportsStrictTools": true
+          }
+        }
+      ]
+    },
+    "llama": {
+      "baseUrl": "http://host.docker.internal:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "placeholder",
+      "models": [{ "id": "<model-id>", "contextWindow": 128000, "maxTokens": 16384 }]
+    }
+  }
+}
+```
+
+The Claude Opus 5.6 entry is needed because the catalogue served to the Pi version Shannon pins does not list that model. Keep `thinkingLevelMap` and `compat` as shown: without them, requests take a form the model rejects.
+
+### Credentials and endpoints
+
+- When the two models use different providers, a provider with its own variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`, the `AWS_` pair) uses only that variable. `SHANNON_AI_API_KEY` goes only to a provider that has none.
+- `SHANNON_AI_BASE_URL` applies to `SHANNON_AI_MODEL` only. The exploit model takes its endpoint from the catalogue or `--models-config`.
+- Shannon refuses to start when it cannot tell the credentials apart: two different providers that both rely on `SHANNON_AI_API_KEY`, or one provider for both models together with `SHANNON_AI_BASE_URL`.
+- Both credentials are present in the scan container, where the agents have shell access.
+
+In `~/.shannon/config.toml` the setting is `core.exploit_model`, and each provider keeps its own section. The setup wizard does not ask for it.
+
+### Refusals
+
+With two models, the cyber-access check sends exploitation work only to the exploit model. An Anthropic or xAI scan model is asked for code analysis instead, tracing input to a sink with no attack commands. OpenAI models get the same access check in either role. A failure names the model at fault in its reference code: `scan-model` or `exploit-model`.
+
+A refusal during the scan is a failure. Shannon does not switch models, reword the prompt, or report the class as clean, and a refused sub-task fails the agent that started it. A refused turn appears as `rawStopReason: "refusal"` in the scan's `error.log`.
+
+**The report is the step most likely to be refused.** It runs on `SHANNON_AI_MODEL` and reads the exploitation evidence, including the attack requests and responses. If it fails, the evidence stays in the workspace: start again with the same `-w` name and only the report reruns.
+
+Changing either model between runs of a workspace works as it does for `SHANNON_AI_MODEL`: completed agents are kept, and the remaining ones use the new setting.
+
+## Claude cyber access
+
+Anthropic's [Cyber Verification Program](https://support.claude.com/en/articles/14604842-cyber-verification-program) grants access by tier. Defense Access covers security operations and vulnerability triage and validation. Penetration testing, red teaming, and exploit development belong to Red Team Access. Confirm with Anthropic which tier covers your use of Shannon, including the analysis steps.
+
+There is no API mode or header for this, and Shannon has no flag for it. An admin of the approved organization assigns the program to a workspace other than the default one in the Claude Console, and requests made with that workspace's credential get the access.
+
+The program's [security requirements](https://support.claude.com/en/articles/17202708-cyber-verification-program-security-requirements) limit credentials:
+
+- Under Defense Access, API keys must be replaced at least every 7 days, and long-lived keys may not be used from February 28, 2027. Red Team Access does not permit static keys at all.
+- Workload Identity Federation is the replacement for automated use. **Shannon does not support it yet**: preflight requires a key or token, and the federation variables are not passed to the container.
+
+Claude Opus 5.6 also requires 30-day data retention, so organizations with zero data retention cannot use it unless Anthropic has authorized them.
+
+### Short-lived login token
+
+`ANTHROPIC_AUTH_TOKEN` accepts a bearer token, such as the one the `ant` CLI issues after `ant auth login`. Get it immediately before the start, in the same command, so it is never written to a file:
+
+```bash
+ANTHROPIC_AUTH_TOKEN="$(ant auth print-credentials --access-token)" ./shannon start -u https://example.com -r ./my-repo -w my-audit
+```
+
+`ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` take precedence when set. Do not put this token in either of them or in `SHANNON_AI_API_KEY`: it would be sent as a Claude Code login.
+
+The token lasts a few hours and is not refreshed inside the container, so a long scan can outlive it. The scan then stops with `AuthenticationError`. Run the same command again with a new token and the same `-w` name; completed agents are not repeated. An expiry before the first agent completes leaves nothing to resume, so start a new scan.
 
 ## Suggested models
 
@@ -373,8 +478,8 @@ Checks run before a scan starts, so mistakes fail immediately rather than partwa
 
 - **Provider and model ID** — validated against the Pi harness catalogue. An unknown provider or model ID fails preflight with a pointer to [pi.dev/models](https://pi.dev/models). To run a model the catalogue does not carry, describe it with [`--models-config`](#custom-model-configuration).
 - **Model configuration** — when `--models-config` is passed, the file is parsed and schema-checked before the scan starts, and a fault fails preflight with the offending field named.
-- **Credential presence** — validated for the selected provider, or read from Pi when `SHANNON_USE_PI_AUTH=1`.
-- **Credential validity** — one minimal request against the model the scan will use, so a rejected key, an exhausted quota, or a model the account cannot reach fails before any agent runs. Bedrock included: its bearer token and region go through the same probe.
+- **Credential presence** — validated for each selected provider, or read from Pi when `SHANNON_USE_PI_AUTH=1`.
+- **Credential validity** — one minimal request against each model the scan will use, so a rejected key, an exhausted quota, or a model the account cannot reach fails before any agent runs. Bedrock included: its bearer token and region go through the same probe.
 
 ## Migrating from the three-tier configuration
 
