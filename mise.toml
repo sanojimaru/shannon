@@ -1,0 +1,6 @@
+[tools]
+node = "22.19.0"
+"github:anthropics/anthropic-cli" = "2.24.0"
+
+[env]
+_.file = ".env"
