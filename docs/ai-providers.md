@@ -169,7 +169,9 @@ ANTHROPIC_AUTH_TOKEN="$(ant auth print-credentials --access-token)" ./shannon st
 
 `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` take precedence when set. With one model, `SHANNON_AI_API_KEY` does too, so leave it unset to use the token. With `SHANNON_AI_EXPLOIT_MODEL` set, the token takes precedence over `SHANNON_AI_API_KEY` for Anthropic. Do not put this token in any of these variables: it would be sent as a Claude Code login.
 
-The token lasts a few hours and is not refreshed inside the container, so a long scan can outlive it. The scan then stops with `AuthenticationError` before the report, including when the expiry hits Agentic SAST or finding reconciliation. Run the same command again with a new token and the same `-w` name; completed agents are not repeated. An expiry before the first agent completes leaves nothing to resume, so start a new scan.
+`~/.shannon/config.toml` has no setting for this token, and a file that selects Anthropic without `api_key` or `oauth_token` is rejected. To use only the token, configure the `npx` CLI through environment variables and leave that file out.
+
+The token lasts a few hours and is not refreshed inside the container, so a long scan can outlive it. The scan then stops with `AuthenticationError` before the report, including when the expiry hits Agentic SAST or finding reconciliation. Run the same command again with a new token and the same `-w` name; completed agents are not repeated. An expiry before the first agent completes leaves nothing to resume, so start a new scan. With `SHANNON_MAX_CONCURRENCY` set, Agentic SAST finishes before the first agent starts, so an expiry during it in a new scan also needs a new scan.
 
 ## Suggested models
 
