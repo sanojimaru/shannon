@@ -3,6 +3,9 @@
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License version 3
 // as published by the Free Software Foundation.
+//
+// Modified 2026-12-25 in the sanojimaru/shannon fork: findings without a structured location are
+// rendered from `vulnerable_location` instead of being omitted.
 
 /** Deterministic report.json to SARIF 2.1.0 renderer, for `exploit=true` runs only. */
 
@@ -158,17 +161,49 @@ function toSastPhysicalLocation(location: SASTSourceLocation) {
  * Fall back to the HTTP entry point when a finding names no file: a result with no location is
  * silently discarded downstream. No `uriBaseId`, since the path does not resolve in the repo.
  */
-function syntheticLocationFromHttp(finding: AddFindingInput) {
-  if (!finding.http_location) return undefined;
-  let uri = finding.http_location.url;
+function syntheticLocationFromHttp(httpLocation: NonNullable<AddFindingInput['http_location']>) {
+  let uri = httpLocation.url;
   try {
-    const parsed = new URL(finding.http_location.url);
+    const parsed = new URL(httpLocation.url);
     uri = `${parsed.pathname}${parsed.hash}`;
   } catch {}
   return {
     physicalLocation: { artifactLocation: { uri } },
-    message: { text: `${finding.http_location.method} ${finding.http_location.url}` },
+    message: { text: `${httpLocation.method} ${httpLocation.url}` },
   };
+}
+
+const DECLARED_ENDPOINT = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/[^\s/]+)?(\/[^\s,;)\]`"']*)/;
+const DECLARED_SOURCE = /(?<![\w@./:-])((?:[\w@.[\]-]+\/)+[\w@.[\]-]+\.\w+):(\d+)/;
+
+/** `uri` for a finding whose declared location names neither a file nor an endpoint. */
+const UNKNOWN_LOCATION_URI = 'unknown-location';
+
+interface DeclaredLocation {
+  readonly location: Record<string, unknown>;
+  readonly webRequest?: { method: string; target: string };
+}
+
+/**
+ * Last resort: `vulnerable_location` is free text, but it is the one location field every finding
+ * must carry. The text itself always travels in the message, so an unparsable one is still reported.
+ */
+function declaredLocation(finding: AddFindingInput, target: string): DeclaredLocation {
+  const [, method, path] = DECLARED_ENDPOINT.exec(finding.vulnerable_location) ?? [];
+  const [, file, line] = DECLARED_SOURCE.exec(finding.vulnerable_location) ?? [];
+
+  const region = file !== undefined && Number(line) > 0 ? { startLine: Number(line) } : undefined;
+  const location = {
+    physicalLocation: {
+      artifactLocation: { uri: file ?? (path && new URL(`http://localhost${path}`).pathname) ?? UNKNOWN_LOCATION_URI },
+      ...(region && { region }),
+    },
+    message: { text: finding.vulnerable_location },
+  };
+  if (method === undefined || path === undefined) return { location };
+
+  const origin = /^https?:\/\/[^\s/?#]+/.exec(target)?.[0] ?? '';
+  return { location, webRequest: { method, target: `${origin}${path}` } };
 }
 
 function buildMessageMarkdown(finding: AddFindingInput): string {
@@ -199,23 +234,32 @@ interface RenderedResult {
   readonly owaspId: string;
 }
 
-function renderResult(finding: AddFindingInput, ruleId: string, ruleCategory: string): RenderedResult | null {
+function renderResult(finding: AddFindingInput, ruleId: string, ruleCategory: string, target: string): RenderedResult {
   const codeLocations = finding.code_locations ?? [];
   const sinks = codeLocations.filter((l) => l.role === 'sink');
   const related = codeLocations.filter((l) => l.role !== 'sink');
   const primary = sinks[0] ?? codeLocations[0];
 
   // Location precedence: analysis-authored code locations, then the validated SAST source
-  // location, then the synthetic HTTP entry point as the last resort before omission.
+  // location, then the synthetic HTTP entry point, then the free-text declared location.
   let locations: unknown[] = [];
+  let webRequest = finding.http_location && {
+    // No `parameters`: SARIF wants a name-to-value map and the deliverable names only the
+    // parameter, so any value here would be invented. It travels in `properties` instead.
+    method: finding.http_location.method,
+    target: finding.http_location.url,
+  };
   if (primary !== undefined) {
     locations = [toPhysicalLocation(primary)];
   } else if (finding.sast_source_location) {
     locations = [toSastPhysicalLocation(finding.sast_source_location)];
+  } else if (finding.http_location) {
+    locations = [syntheticLocationFromHttp(finding.http_location)];
   } else {
-    locations = [syntheticLocationFromHttp(finding)].filter((location) => location !== undefined);
+    const declared = declaredLocation(finding, target);
+    locations = [declared.location];
+    webRequest = declared.webRequest;
   }
-  if (locations.length === 0) return null;
 
   const properties: Record<string, unknown> = { findingId: finding.finding_id };
   if (finding.http_location?.parameter) properties.parameter = finding.http_location.parameter;
@@ -240,11 +284,7 @@ function renderResult(finding: AddFindingInput, ruleId: string, ruleCategory: st
       ...(related.length > 0 && {
         relatedLocations: related.map((l, i) => ({ id: i + 1, ...toPhysicalLocation(l) })),
       }),
-      ...(finding.http_location && {
-        // No `parameters`: SARIF wants a name-to-value map and the deliverable names only the
-        // parameter, so any value here would be invented. It travels in `properties` instead.
-        webRequest: { method: finding.http_location.method, target: finding.http_location.url },
-      }),
+      ...(webRequest && { webRequest }),
       taxa: [
         {
           id: owaspId,
@@ -256,7 +296,7 @@ function renderResult(finding: AddFindingInput, ruleId: string, ruleCategory: st
   };
 }
 
-/** Render a SARIF 2.1.0 log from the structured report. Findings with no location are omitted. */
+/** Render a SARIF 2.1.0 log from the structured report. Every finding produces a result. */
 export function renderSarif(data: ReportData, options: SarifOptions): string {
   const { report_meta, not_assessed = [] } = data;
   const findings = orderFindings(data.findings);
@@ -266,8 +306,7 @@ export function renderSarif(data: ReportData, options: SarifOptions): string {
   for (const finding of findings) {
     const ruleCategory = RULES[finding.category] === undefined ? 'Miscellaneous' : finding.category;
     const rule = RULES[ruleCategory] as SarifRule;
-    const result = renderResult(finding, rule.id, ruleCategory);
-    if (result !== null) rendered.push(result);
+    rendered.push(renderResult(finding, rule.id, ruleCategory, report_meta.target));
   }
 
   // Only classes that produced a result are declared, and `ruleIndex` is the position in this list.
