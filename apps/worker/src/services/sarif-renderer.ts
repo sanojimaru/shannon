@@ -173,8 +173,14 @@ function syntheticLocationFromHttp(httpLocation: NonNullable<AddFindingInput['ht
   };
 }
 
-const DECLARED_ENDPOINT = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?:\/\/[^\s/]+)?(\/[^\s,;)\]`"']*)/;
-const DECLARED_SOURCE = /(?<![\w@./:-])((?:[\w@.[\]-]+\/)+[\w@.[\]-]+\.\w+):(\d+)/;
+/** Tried in order: a URL may be an SSRF payload and `/` incidental, so a plain path wins over both. */
+const DECLARED_ENDPOINTS = [
+  /\b(GET|POST|PUT|PATCH|DELETE)\s+()(\/[^\s,;)\]`"']*[^\s,;)\]`"'.:])/,
+  /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?:\/\/[^\s/]+)?(\/(?:[^\s,;)\]`"']*[^\s,;)\]`"'.:])?)/,
+];
+/** Captures a repo-relative path: the worker mounts the target at `/repos/<name>`. */
+const DECLARED_SOURCE =
+  /(?<![\w@./-]|:\/\/\S*)(?:\/repos\/[^\s/]+\/|\/)?((?:[\w@.][\w@.[\]-]*\/)(?:[\w@.[\]-]+\/)*[\w@.[\]-]+\.\w+):(\d+)/;
 
 /** `uri` for a finding whose declared location names neither a file nor an endpoint. */
 const UNKNOWN_LOCATION_URI = 'unknown-location';
@@ -186,11 +192,21 @@ interface DeclaredLocation {
 
 /**
  * Last resort: `vulnerable_location` is free text, but it is the one location field every finding
- * must carry. The text itself always travels in the message, so an unparsable one is still reported.
+ * must carry. The title is searched when it names no endpoint or no file. The text itself always
+ * travels in the message, so an unparsable one is still reported.
  */
 function declaredLocation(finding: AddFindingInput, target: string): DeclaredLocation {
-  const [, method, path] = DECLARED_ENDPOINT.exec(finding.vulnerable_location) ?? [];
-  const [, file, line] = DECLARED_SOURCE.exec(finding.vulnerable_location) ?? [];
+  const find = (patterns: RegExp[]) => {
+    for (const text of [finding.vulnerable_location, finding.title]) {
+      for (const pattern of patterns) {
+        const match = pattern.exec(text);
+        if (match) return match;
+      }
+    }
+    return [];
+  };
+  const [, method, declaredOrigin, path] = find(DECLARED_ENDPOINTS);
+  const [, file, line] = find([DECLARED_SOURCE]);
 
   const region = file !== undefined && Number(line) > 0 ? { startLine: Number(line) } : undefined;
   const location = {
@@ -202,7 +218,7 @@ function declaredLocation(finding: AddFindingInput, target: string): DeclaredLoc
   };
   if (method === undefined || path === undefined) return { location };
 
-  const origin = /^https?:\/\/[^\s/?#]+/.exec(target)?.[0] ?? '';
+  const origin = declaredOrigin || (/^https?:\/\/[^\s/?#]+/.exec(target)?.[0] ?? '');
   return { location, webRequest: { method, target: `${origin}${path}` } };
 }
 
