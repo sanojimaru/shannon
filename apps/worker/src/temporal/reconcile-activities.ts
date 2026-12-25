@@ -87,6 +87,7 @@ const STABLE_FAILURE_TYPES: ReadonlySet<string> = new Set(RECONCILIATION_STABLE_
 }
 
 const DEFAULT_RETRYABILITY: Readonly<Record<ReconciliationStableFailureType, boolean>> = Object.freeze({
+  AuthenticationError: false,
   TaskFormationModelError: true,
   SastEnrichmentModelError: true,
   ReconciliationArtifactNotFound: true,
@@ -105,6 +106,7 @@ const DEFAULT_RETRYABILITY: Readonly<Record<ReconciliationStableFailureType, boo
  * which every reconciliation activity carries in its input.
  */
 const SAFE_FAILURE_MESSAGES: Readonly<Record<ReconciliationStableFailureType, string>> = Object.freeze({
+  AuthenticationError: 'The model provider rejected the credential while working on {class} findings.',
   TaskFormationModelError: 'Shannon could not group {class} findings into test cases.',
   SastEnrichmentModelError: 'Shannon could not add code context to the {class} findings from static analysis.',
   ReconciliationArtifactNotFound:
@@ -286,6 +288,16 @@ function normalizeFailure(
 ): never {
   const cancellation = cancellationFrom(error, signal);
   if (cancellation !== undefined) throw cancellation;
+
+  // A rejected credential keeps its own type, so the workflow stops the scan instead of recording
+  // one failed class.
+  const wrapsModelCall =
+    error instanceof TaskFormationModelError ||
+    error instanceof SastEnrichmentModelError ||
+    error instanceof TaskFormationExecutorError;
+  if (wrapsModelCall && error.credentialRejected) {
+    throw applicationFailure('AuthenticationError', false, stage, vulnerabilityClass);
+  }
 
   if (error instanceof TaskFormationModelError) {
     throw applicationFailure('TaskFormationModelError', error.retryable, stage, vulnerabilityClass, {

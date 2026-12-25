@@ -47,7 +47,7 @@ Credentials: environment variables win over the saved config. Check presence onl
 
 ```bash
 test -f ~/.shannon/config.toml && echo "saved config found"
-env | grep -E '^(SHANNON_AI_MODEL|SHANNON_AI_API_KEY|ANTHROPIC_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|XAI_API_KEY|AWS_BEARER_TOKEN_BEDROCK|AWS_REGION|SHANNON_USE_PI_AUTH)=' | cut -d= -f1
+env | grep -E '^(SHANNON_AI_MODEL|SHANNON_AI_EXPLOIT_MODEL|SHANNON_AI_API_KEY|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|OPENAI_API_KEY|XAI_API_KEY|AWS_BEARER_TOKEN_BEDROCK|AWS_REGION|SHANNON_USE_PI_AUTH)=' | cut -d= -f1
 ```
 
 Anthropic accepts either `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`. Bedrock needs both `AWS_BEARER_TOKEN_BEDROCK` and `AWS_REGION`. If there is no saved config and no complete credential, ask the user to run `npx @keygraph/shannon@latest setup` in their own terminal, then continue. On Windows, Shannon runs only inside WSL2. For provider details (Anthropic, OpenAI, xAI, Bedrock, gateways, local models, Codex, Grok, or Claude Code subscriptions) read the "AI Providers" section of [references/llms-full.txt](references/llms-full.txt).

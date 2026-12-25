@@ -22,6 +22,7 @@ import { type LoggableAgentName, normalizeSemanticLabel } from '../../audit/safe
 import { PI_RETRY_SETTINGS } from './retry-settings.js';
 import { PI_THINKING_LEVEL } from './thinking-level.js';
 import { TraceEmitter } from './trace-emitter.js';
+import { isRefusal } from './turn-error.js';
 
 export interface TaskToolContext {
   readonly cwd: string;
@@ -33,6 +34,8 @@ export interface TaskToolContext {
   readonly workflowLogPath?: string | undefined;
   readonly onDelegationStart?: ((child: string) => Promise<void>) | undefined;
   readonly cancellationSignal?: AbortSignal | undefined;
+  /** Called with the child turn the provider refused, so the parent run can fail on it. */
+  readonly onRefusal?: ((message: AssistantMessage) => void) | undefined;
   readonly onUsage?: (usage: {
     readonly cost: number;
     readonly inputTokens: number;
@@ -166,6 +169,7 @@ export function createTaskTool(config: TaskToolContext): ToolDefinition {
           if (event.type !== 'turn_end') return;
           turns += 1;
           const message = event.message as AssistantMessage | undefined;
+          if (message && isRefusal(message)) config.onRefusal?.(message);
           for (const block of message?.content ?? []) {
             if (block.type === 'text' && block.text) {
               resultText += (resultText ? '\n' : '') + block.text;

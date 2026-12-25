@@ -18,7 +18,7 @@ export interface SastEnrichmentUsage {
 export type SastEnrichmentBatchOutcome =
   | { status: 'ok'; vulnerabilities: unknown[]; usage: SastEnrichmentUsage }
   | { status: 'aborted'; usage: SastEnrichmentUsage; message: string }
-  | { status: 'failed'; usage: SastEnrichmentUsage; message: string; terminal: boolean };
+  | { status: 'failed'; usage: SastEnrichmentUsage; message: string; terminal: boolean; credentialRejected?: true };
 
 export interface SastEnrichmentBatchRequest {
   vulnerabilityClass: ReconciliationClass;
@@ -74,6 +74,7 @@ export async function runSastEnrichmentBatch<TModelContext>(
       usage,
       message: 'SAST enrichment did not return one complete submit_result call',
       terminal: isTerminalProviderFailure(result),
+      ...(result.providerFailure?.type === 'AuthenticationError' && { credentialRejected: true }),
     };
   }
 

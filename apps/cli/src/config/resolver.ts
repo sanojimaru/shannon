@@ -15,6 +15,7 @@ import {
   DEFAULT_MODEL_SPEC,
   GENERIC_API_KEY_ENV,
   isCuratedProvider,
+  MODEL_ROLE_ENV,
   PROVIDER_API_KEY_ENV,
   parseModelSpec,
 } from '../model-spec.js';
@@ -34,6 +35,7 @@ interface ConfigMapping {
 const CONFIG_MAP: readonly ConfigMapping[] = [
   // Core — base_url points any provider at a proxy or gateway
   { env: 'SHANNON_AI_MODEL', toml: 'core.model', type: 'string' },
+  { env: MODEL_ROLE_ENV.exploit, toml: 'core.exploit_model', type: 'string' },
   { env: 'SHANNON_AI_BASE_URL', toml: 'core.base_url', type: 'string' },
 
   // Anthropic
@@ -133,8 +135,8 @@ function buildSchema(): Map<string, Map<string, TOMLType>> {
 }
 
 /**
- * Check that the section backing the selected provider carries a usable
- * credential. `core.model` names the provider, so only that section is required;
+ * Check that the section backing a selected provider carries a usable credential.
+ * `core.model` and `core.exploit_model` name the providers, so only their sections are required;
  * other providers' sections are ignored and never forwarded. An uncurated
  * provider draws its credential from the generic [provider] section.
  */
@@ -228,6 +230,17 @@ function validateConfig(config: TOMLConfig): string[] {
 
   // 5. The selected provider's section must carry a credential
   validateProviderFields(config, spec.providerId, errors);
+
+  // 6. A separate exploit model brings its own provider
+  const exploitValue = config.core?.exploit_model;
+  if (typeof exploitValue === 'string' && exploitValue.trim() !== '') {
+    const exploitSpec = parseModelSpec(exploitValue, MODEL_ROLE_ENV.exploit);
+    if (typeof exploitSpec === 'string') {
+      errors.push(`[core].exploit_model — ${exploitSpec}`);
+    } else if (exploitSpec.providerId !== spec.providerId) {
+      validateProviderFields(config, exploitSpec.providerId, errors);
+    }
+  }
 
   return errors;
 }

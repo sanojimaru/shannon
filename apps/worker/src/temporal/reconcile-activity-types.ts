@@ -263,6 +263,7 @@ export function resolveReconciliationActivityBudget(
 }
 
 export const RECONCILIATION_STABLE_FAILURE_TYPES = Object.freeze([
+  'AuthenticationError',
   'TaskFormationModelError',
   'SastEnrichmentModelError',
   'ReconciliationArtifactNotFound',

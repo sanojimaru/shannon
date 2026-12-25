@@ -8,7 +8,7 @@
 
 import { promises as fsPromises } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_MODEL_SPEC } from '../ai/models.js';
+import { DEFAULT_MODEL_SPEC, MODEL_ROLE_ENV } from '../ai/models.js';
 import { isCapellaSafeFailureMessage, isCapellaTerminalStageLabel } from '../ai/sast/capella/safe-failures.js';
 import { CAPELLA_STAGE_LABELS, type CapellaStage } from '../ai/sast/types.js';
 import { type ErrorCode, isProviderFailureCategory } from '../types/errors.js';
@@ -191,6 +191,18 @@ function validationCheckLines(summary: WorkflowSummary): string[] {
 /** The model under validation, resolved exactly as the worker resolves it (see worker.ts). */
 function validationModelSpec(): string {
   return process.env.SHANNON_AI_MODEL?.trim() || DEFAULT_MODEL_SPEC;
+}
+
+/** The separately configured exploit model, or undefined when one model runs everything. */
+function exploitModelSpec(): string | undefined {
+  return process.env[MODEL_ROLE_ENV.exploit]?.trim() || undefined;
+}
+
+/** Both model specs, padded to the block's label width. Empty when one model runs everything. */
+function modelPairLines(labelWidth: number): string[] {
+  const exploitModel = exploitModelSpec();
+  if (exploitModel === undefined) return [];
+  return [`${'Model:'.padEnd(labelWidth)}${validationModelSpec()}`, `${'Exploit:'.padEnd(labelWidth)}${exploitModel}`];
 }
 
 /** Keep normal PI names readable and losslessly quote any unexpected name. */
@@ -514,6 +526,7 @@ export class WorkflowLogger {
         `Workflow ID: ${workflowId}`,
         `Target URL:  ${safeTargetUrl(this.sessionMetadata.webUrl)}`,
         `Started:     ${formatTimestamp()}`,
+        ...modelPairLines(13),
         '================================================================================',
         '',
       ].join('\n');
@@ -594,6 +607,7 @@ export class WorkflowLogger {
       '================================================================================',
       marker,
       `Resumed At:           ${formatTimestamp()}`,
+      ...modelPairLines(22),
       '================================================================================',
       '',
     ].join('\n');
@@ -745,6 +759,7 @@ export class WorkflowLogger {
       `Duration:    ${formatDuration(Math.max(0, summary.totalDurationMs))}`,
       `Total Cost:  $${Math.max(0, summary.totalCostUsd).toFixed(4)}`,
       ...(validationOnly ? [`Model:       ${validationModelSpec()}`] : []),
+      ...(validationOnly && exploitModelSpec() !== undefined ? [`Exploit:     ${exploitModelSpec()}`] : []),
       ...(validationOnly ? [] : [`Agents:      ${completedAgents.length} ran, ${skippedAgents.length} skipped`]),
       ...validationCheckLines(summary),
     ];

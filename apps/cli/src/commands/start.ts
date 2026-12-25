@@ -17,7 +17,7 @@ import { runExpPhp2shell } from '../exp-php2shell/run.js';
 import { prepareWorktreeGitMounts } from '../git-worktree.js';
 import { getWorkspacesDir, initHome } from '../home.js';
 import { commandPrefix, isLocal } from '../mode.js';
-import { resolveModelSpec } from '../model-spec.js';
+import { configuredModelRoles, exploitModelConfigured, resolveModelSpec } from '../model-spec.js';
 import {
   expandHome,
   FINAL_REPORT_MD_FILENAME,
@@ -524,15 +524,13 @@ export async function start(args: StartArgs): Promise<void> {
         // Hold until startup clears, so an unreachable target or bad credential is reported here
         // rather than after "Scan started".
         spinner.message(PREFLIGHT_LABEL);
-        const spec = resolveModelSpec();
-        const providerId = typeof spec === 'string' ? '' : spec.providerId;
         // Cyber-access verification only runs for OpenAI/Anthropic/xAI; when following, the tailed log shows the login.
         // Mirrors CYBER_GATED_PROVIDERS in the worker (apps/worker/src/services/cyber-access-verification.ts).
-        const showCyberAccess =
-          providerId === 'anthropic' ||
-          providerId === 'openai' ||
-          providerId === 'openai-codex' ||
-          providerId === 'xai';
+        const showCyberAccess = configuredModelRoles().some((role) => {
+          const spec = resolveModelSpec(role);
+          const providerId = typeof spec === 'string' ? '' : spec.providerId;
+          return ['anthropic', 'openai', 'openai-codex', 'xai'].includes(providerId);
+        });
         const outcome = await awaitStartupOutcome(workflowId, (label) => spinner.message(label), {
           showCyberAccess,
           showAppLogin: !args.follow,
@@ -800,6 +798,10 @@ function printInfo(args: StartArgs, workspace: string, repoPath: string, workspa
   const spec = resolveModelSpec();
   if (typeof spec !== 'string') {
     console.log(`  Model:      ${spec.providerId}:${spec.modelId}`);
+  }
+  const exploitSpec = resolveModelSpec('exploit');
+  if (exploitModelConfigured() && typeof exploitSpec !== 'string') {
+    console.log(`  Exploit:    ${exploitSpec.providerId}:${exploitSpec.modelId}`);
   }
 
   if (!interactive) {

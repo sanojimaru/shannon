@@ -5,6 +5,7 @@
 // as published by the Free Software Foundation.
 
 import { type AssistantMessage, isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai';
+import { usesAnthropicBearerToken } from '../ai/models.js';
 import {
   ErrorCode,
   type PentestErrorContext,
@@ -236,8 +237,24 @@ export function isProviderRetryable(error: unknown, contextWindow?: number): boo
   return isRetryableAssistantError(asAssistantMessage(error, text));
 }
 
-/** Error type of a provider failure. Only a typed PentestError may be auth/config; raw messages never are. */
+/**
+ * A 401 on the Anthropic bearer token. The token is short-lived and cannot be refreshed inside the
+ * container, so an expiry mid-scan is expected and must surface as an authentication failure. pi
+ * flattens the response into an errored turn whose message starts with the HTTP status, which is
+ * the only part read here.
+ */
+function isRejectedBearerToken(error: unknown): boolean {
+  const record = objectRecord(error);
+  if (record?.provider !== 'anthropic' || record.stopReason !== 'error') return false;
+  return usesAnthropicBearerToken() && /^401\b/u.test(providerFailureText(error));
+}
+
+/**
+ * Error type of a provider failure. Only a typed PentestError or a rejected bearer token may be
+ * auth/config; any other raw message never is.
+ */
 function providerType(error: unknown): ProviderFailure['type'] {
+  if (isRejectedBearerToken(error)) return 'AuthenticationError';
   if (error instanceof PentestError && error.code !== undefined) {
     const classified = classifyByErrorCode(error.code, error.retryable);
     if (classified.type === 'AuthenticationError') return 'AuthenticationError';
@@ -261,6 +278,7 @@ export function providerCategory(error: unknown, contextWindow?: number): Provid
     }
     return 'unknown';
   }
+  if (isRejectedBearerToken(error)) return 'authentication';
   const text = providerFailureText(error);
   if (isProviderOverflow(error, text, contextWindow)) return 'context_limit';
   const status = structuredProviderStatus(error);

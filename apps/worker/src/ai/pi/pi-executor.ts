@@ -11,6 +11,7 @@
 
 import os from 'node:os';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -28,13 +29,13 @@ import type { AuditSession } from '../../audit/index.js';
 import { isLoggableAgentName, type SafeErrorDetails, safeErrorFromUnknown } from '../../audit/safe-fields.js';
 import { BASH_TIMEOUT_EXTENSION_DIR, deliverablesDir } from '../../paths.js';
 import { isRetryableFailure, PentestError } from '../../services/error-handling.js';
-import { AGENT_VALIDATORS } from '../../session-manager.js';
+import { AGENT_VALIDATORS, modelRoleForAgent } from '../../session-manager.js';
 import type { ActivityLogger } from '../../types/activity-logger.js';
 import { isBrowserAgent } from '../../utils/browser-agents.js';
 import { formatTimestamp } from '../../utils/formatting.js';
 import { Timer } from '../../utils/metrics.js';
 import { createAuditLogger } from '../audit-logger.js';
-import { resolveModelSelection } from '../models.js';
+import { exploitModelConfigured, resolveModelSelection } from '../models.js';
 import {
   detectExecutionContext,
   formatAssistantOutput,
@@ -270,7 +271,7 @@ export async function runPiPrompt(
 
   // 4. Resolve model + auth, then assemble the tool set (universal task/todo tools
   //    plus any caller-supplied collector/submit tools).
-  const selection = await resolveModelSelection();
+  const selection = await resolveModelSelection(modelRoleForAgent(agentName));
   const resourceLoader = await buildResourceLoader(sourceDir, logger, agentName);
   const agentNameCandidate = agentName ?? '';
   const parentAgentName = isLoggableAgentName(agentNameCandidate) ? agentNameCandidate : 'pre-recon';
@@ -280,6 +281,7 @@ export async function runPiPrompt(
   const traceEmitter = workflowLogPath
     ? new TraceEmitter(workflowLogPath, { kind: 'agent', agent: parentAgentName })
     : undefined;
+  let childRefusal: AssistantMessage | undefined;
   // Accumulates usage from in-process `task` child sessions so the parent's reported
   // cost includes sub-agent spend (their getSessionStats is separate from ours).
   const childUsage: ChildUsage = { cost: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -301,6 +303,13 @@ export async function runPiPrompt(
         childUsage.cacheWriteTokens += usage.cacheWriteTokens;
       },
       createResourceLoader: () => buildResourceLoader(sourceDir, logger, agentName),
+      // With models assigned by role, a child's refusal must fail the agent: the parent model only
+      // sees a failed sub-task and could finish as though the delegated work had found nothing.
+      ...(exploitModelConfigured() && {
+        onRefusal: (message: AssistantMessage) => {
+          childRefusal ??= message;
+        },
+      }),
       ...(cancellationSignal && { cancellationSignal }),
     }),
     createTodoWriteTool(),
@@ -407,6 +416,10 @@ export async function runPiPrompt(
     await session.prompt(fullPrompt);
 
     // 7. Surface any error captured during the run.
+    if (!pendingError && childRefusal) {
+      pendingError = providerTurnError(childRefusal, 'Sub-agent refused', selection.model.contextWindow);
+      pendingProviderDetails = safeProviderTurnDetails(childRefusal, selection.model.contextWindow);
+    }
     if (pendingError) throw pendingError;
 
     // 8. Read usage/cost and final text.

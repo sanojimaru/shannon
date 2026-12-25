@@ -19,6 +19,7 @@ import {
   WORKFLOW_FAILURE_HINTS,
   type WorkflowFailureType,
 } from '../types/workflow-failures.js';
+import type { AgenticSastState } from './shared.js';
 
 /** Maps a failure type to an ErrorCode; types without a natural code are left out. */
 const ERROR_TYPE_TO_CODE: Readonly<Partial<Record<WorkflowFailureType, ErrorCode>>> = {
@@ -89,6 +90,27 @@ export function classifyWorkflowFailure(error: unknown): WorkflowFailure | undef
   return failure;
 }
 
+/** Whether a failure was caused by the provider rejecting the credential, wherever it surfaced. */
+export function isCredentialFailure(error: unknown): boolean {
+  return classifyWorkflowFailure(error)?.type === 'AuthenticationError';
+}
+
+/** Capella reports a rejected credential as its provider category or as its own machine code. */
+const CAPELLA_CREDENTIAL_CODES: ReadonlySet<string> = new Set(['authentication', 'AUTHENTICATION']);
+
+/**
+ * Whether agentic SAST lost its credential, including when it recovered by exporting the findings
+ * of an earlier stage. Such a run is incomplete in a way that a resume with a valid credential
+ * repairs, so its findings must not be published as final.
+ */
+export function capellaLostCredential(agenticSast: AgenticSastState): boolean {
+  if (agenticSast.status === 'failed') return CAPELLA_CREDENTIAL_CODES.has(agenticSast.errorCode ?? '');
+  if (agenticSast.status === 'succeeded') {
+    return CAPELLA_CREDENTIAL_CODES.has(agenticSast.recoveredFailure?.errorCode ?? '');
+  }
+  return false;
+}
+
 export function terminalFailureDetails(failure: WorkflowFailure): TerminalFailureDetails {
   return {
     failureType: failure.type,
@@ -102,6 +124,12 @@ function workflowFailureReference(failure: WorkflowFailure): string {
 
 const WORKFLOW_PHASE_SET = new Set<string>(WORKFLOW_PHASES);
 const AGENT_NAME_SET = new Set<string>(ALL_AGENTS);
+
+/** Hints name SHANNON_AI_MODEL; a failure attributed to the exploit model points at its own variable. */
+function hintForModelRole(hint: string, checkCode: string | undefined): string {
+  if (!checkCode?.startsWith('exploit-model')) return hint;
+  return hint.replaceAll('SHANNON_AI_MODEL', 'SHANNON_AI_EXPLOIT_MODEL');
+}
 
 /**
  * Format a structured, closed-field error string from workflow catch context.
@@ -133,7 +161,7 @@ export function formatWorkflowError(
 
   segments.push(SAFE_WORKFLOW_FAILURE_MESSAGES[failure.type]);
   const hint = WORKFLOW_FAILURE_HINTS[failure.type];
-  if (hint) segments.push(`Hint: ${hint}`);
+  if (hint) segments.push(`Hint: ${hintForModelRole(hint, failure.checkCode)}`);
   segments.push(`Reference code: ${workflowFailureReference(failure)}`);
   return segments.join('|');
 }

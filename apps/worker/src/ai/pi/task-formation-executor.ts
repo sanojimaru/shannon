@@ -98,6 +98,8 @@ export class TaskFormationExecutorError extends Error {
   readonly code: string;
   readonly retryable: boolean;
   readonly failureKind: TaskFormationExecutorFailureKind;
+  /** The provider rejected the credential, so neither a retry nor a fallback can help. */
+  readonly credentialRejected: boolean;
   readonly fallbackReason: TaskFormationFallbackReason | undefined;
   readonly usage: TaskFormationUsage;
   readonly modelCalls: number;
@@ -107,6 +109,7 @@ export class TaskFormationExecutorError extends Error {
     message: string;
     retryable: boolean;
     failureKind: TaskFormationExecutorFailureKind;
+    credentialRejected?: boolean;
     fallbackReason?: TaskFormationFallbackReason;
     usage?: TaskFormationUsage;
     modelCalls?: number;
@@ -115,6 +118,7 @@ export class TaskFormationExecutorError extends Error {
     this.code = options.code;
     this.retryable = options.retryable;
     this.failureKind = options.failureKind;
+    this.credentialRejected = options.credentialRejected ?? false;
     this.fallbackReason = options.fallbackReason;
     this.usage = options.usage ?? zeroUsage();
     this.modelCalls = options.modelCalls ?? 0;
@@ -485,6 +489,7 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
           message: providerFailureSentence(failure),
           retryable: failure.retryable,
           failureKind: 'model',
+          credentialRejected: failure.type === 'AuthenticationError',
           ...(failure.retryable && { fallbackReason: 'retryable_model_failure' }),
         });
       }
@@ -687,6 +692,7 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
       message: providerFailureSentence(failure),
       retryable: failure.retryable,
       failureKind: 'model',
+      credentialRejected: failure.type === 'AuthenticationError',
       ...(failure.retryable && { fallbackReason: 'retryable_model_failure' }),
     });
   }
@@ -741,6 +747,7 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
         message: providerFailureSentence(failure),
         retryable: failure.retryable,
         failureKind: 'model',
+        credentialRejected: failure.type === 'AuthenticationError',
         ...(failure.retryable && { fallbackReason: 'retryable_model_failure' }),
         usage: outcome.usage,
         modelCalls,
@@ -759,6 +766,7 @@ class StandaloneTaskFormationExecutor implements TaskFormationExecutor {
         message: providerFailureSentence(failure),
         retryable: failure.retryable,
         failureKind: 'model',
+        credentialRejected: failure.type === 'AuthenticationError',
         ...(failure.retryable && { fallbackReason: 'retryable_model_failure' }),
         usage: outcome.usage,
         modelCalls,
